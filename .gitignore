@@ -1,0 +1,5 @@
+node_modules/
+*.log
+*.vnpkg
+*.zip
+.DS_Store

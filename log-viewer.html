@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebDAV 同步日志查看器</title>
+  <style>
+    :root {
+      --bg: #14161f;
+      --panel: #1b1e2b;
+      --panel-2: #222637;
+      --border: #30364d;
+      --text: #e6e9f4;
+      --muted: #8f96b2;
+      --info: #7aa2f7;
+      --sync: #bb9af7;
+      --ok: #73daca;
+      --warn: #e0af68;
+      --error: #f7768e;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      overflow: hidden;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .title-area { display: flex; align-items: center; gap: 10px; margin-right: 6px; }
+    .title-area h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: 0.02em; }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 2px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+    .status-pill.syncing { border-color: var(--sync); color: var(--sync); }
+    .status-pill.syncing .status-dot {
+      background: var(--sync); box-shadow: 0 0 8px var(--sync);
+      animation: pulse .7s infinite alternate;
+    }
+    @keyframes pulse { from { opacity: .35; } to { opacity: 1; } }
+
+    .filter-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 8px 14px; background: #181b26; border-bottom: 1px solid var(--border);
+    }
+    .level-tabs { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+    .lv-btn {
+      padding: 4px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--panel-2); color: var(--muted); font-size: 12px;
+      cursor: pointer; font-weight: 600; transition: all .14s;
+    }
+    .lv-btn:hover { color: var(--text); filter: brightness(1.1); }
+    .lv-btn.active { background: #2d344d; color: var(--text); border-color: var(--info); }
+    .lv-btn[data-level="SYNC"].active { border-color: var(--sync); color: var(--sync); }
+    .lv-btn[data-level="OK"].active { border-color: var(--ok); color: var(--ok); }
+    .lv-btn[data-level="WARN"].active { border-color: var(--warn); color: var(--warn); }
+    .lv-btn[data-level="ERROR"].active { border-color: var(--error); color: var(--error); }
+
+    input[type="text"] {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 5px 10px; font-size: 12.5px; min-width: 220px; outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--info); }
+
+    button {
+      padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--panel-2); color: var(--text); font-size: 12.5px; font-weight: 600;
+      cursor: pointer; transition: all .14s;
+    }
+    button:hover:not(:disabled) { filter: brightness(1.12); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.primary {
+      background: linear-gradient(90deg, #7e74c4, #cf7b9f); border-color: transparent; color: #fff;
+    }
+    button.danger { color: var(--error); border-color: rgba(247, 118, 142, 0.38); }
+
+    .check-label {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 12px; color: var(--muted); cursor: pointer; user-select: none;
+    }
+
+    .log-viewport {
+      flex: 1; overflow: auto; padding: 8px 0;
+      font-family: "Cascadia Mono", "Consolas", "JetBrains Mono", "Microsoft YaHei UI", monospace;
+      font-size: 12.5px; line-height: 1.6; background: #11131b;
+    }
+    .log-viewport.nowrap .log-msg { white-space: pre; }
+    .log-row {
+      display: grid; grid-template-columns: 48px 158px 66px 1fr;
+      gap: 10px; padding: 2px 14px; border-left: 2px solid transparent;
+    }
+    .log-row:hover { background: rgba(255, 255, 255, 0.035); }
+    .log-row.lv-ERROR { background: rgba(247, 118, 142, 0.08); border-left-color: var(--error); }
+    .log-row.lv-WARN { background: rgba(224, 175, 104, 0.07); border-left-color: var(--warn); }
+    .log-row.lv-OK { border-left-color: var(--ok); }
+    .log-row.lv-SYNC { border-left-color: var(--sync); }
+    .log-ln { color: #565d78; text-align: right; user-select: none; }
+    .log-ts { color: #7982a9; white-space: nowrap; }
+    .log-lv {
+      font-weight: 700; text-align: center; border-radius: 4px; padding: 0 4px;
+      font-size: 11px; align-self: start; margin-top: 2px; white-space: nowrap;
+    }
+    .lv-INFO .log-lv { color: var(--info); background: rgba(122, 162, 247, 0.14); }
+    .lv-SYNC .log-lv { color: var(--sync); background: rgba(187, 154, 247, 0.16); }
+    .lv-OK .log-lv { color: var(--ok); background: rgba(115, 218, 202, 0.15); }
+    .lv-WARN .log-lv { color: var(--warn); background: rgba(224, 175, 104, 0.16); }
+    .lv-ERROR .log-lv { color: var(--error); background: rgba(247, 118, 142, 0.18); }
+
+    .log-msg { color: var(--text); white-space: pre-wrap; word-break: break-word; }
+    .lv-ERROR .log-msg { color: #ffb5c2; }
+    .lv-OK .log-msg { color: #c7f5ec; }
+    .lv-WARN .log-msg { color: #f6dca8; }
+
+    .empty-state {
+      height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      color: var(--muted); gap: 8px; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; font-size: 13px;
+    }
+
+    .statusbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 6px 14px; background: var(--panel); border-top: 1px solid var(--border);
+      font-size: 11.5px; color: var(--muted);
+    }
+    .file-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 65%; }
+    .toast {
+      position: fixed; right: 16px; bottom: 38px; background: #23283d; border: 1px solid var(--info);
+      color: var(--text); padding: 7px 13px; border-radius: 8px; font-size: 12px;
+      opacity: 0; transition: opacity .2s; pointer-events: none;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="toolbar-group">
+      <div class="title-area">
+        <h1>WebDAV 同步日志</h1>
+        <span class="status-pill" id="statusPill">
+          <span class="status-dot"></span>
+          <span id="statusText">就绪</span>
+        </span>
+      </div>
+    </div>
+    <div class="toolbar-group">
+      <button class="primary" id="btnSyncNow">立即同步</button>
+      <button id="btnCopy">复制日志</button>
+      <button id="btnReveal">定位 .log 文件</button>
+      <button class="danger" id="btnClear">清空日志</button>
+    </div>
+  </div>
+
+  <div class="filter-bar">
+    <div class="level-tabs" id="levelTabs">
+      <button class="lv-btn active" data-level="ALL">全部 (<span id="cntALL">0</span>)</button>
+      <button class="lv-btn" data-level="SYNC">变更 (<span id="cntSYNC">0</span>)</button>
+      <button class="lv-btn" data-level="OK">完成 (<span id="cntOK">0</span>)</button>
+      <button class="lv-btn" data-level="WARN">警告 (<span id="cntWARN">0</span>)</button>
+      <button class="lv-btn" data-level="ERROR">错误 (<span id="cntERROR">0</span>)</button>
+    </div>
+    <div class="toolbar-group">
+      <input id="searchInput" type="text" placeholder="搜索日志关键词 / 报错信息..." />
+      <label class="check-label"><input type="checkbox" id="chkWrap" checked /> 自动换行</label>
+      <label class="check-label"><input type="checkbox" id="chkAutoScroll" checked /> 跟随最新</label>
+    </div>
+  </div>
+
+  <div class="log-viewport" id="viewport"></div>
+
+  <div class="statusbar">
+    <span class="file-path" id="filePathText">日志文件：-</span>
+    <span id="countSummary">0 / 0 行 · 按 Esc 关闭窗口</span>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let allEntries = [];
+    let currentLevel = 'ALL';
+    let isSyncing = false;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      setTimeout(() => el.classList.remove('show'), 2000);
+    }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function updateSyncUi(syncing) {
+      isSyncing = syncing;
+      const pill = document.getElementById('statusPill');
+      const text = document.getElementById('statusText');
+      const btn = document.getElementById('btnSyncNow');
+      pill.classList.toggle('syncing', syncing);
+      text.textContent = syncing ? '同步中...' : '就绪';
+      btn.disabled = syncing;
+    }
+
+    function updateLevelCounts() {
+      const counts = { ALL: allEntries.length, SYNC: 0, OK: 0, WARN: 0, ERROR: 0 };
+      for (const e of allEntries) {
+        if (counts[e.level] !== undefined) counts[e.level]++;
+      }
+      for (const [k, v] of Object.entries(counts)) {
+        const el = document.getElementById('cnt' + k);
+        if (el) el.textContent = String(v);
+      }
+    }
+
+    function matchesFilter(entry) {
+      if (currentLevel !== 'ALL' && entry.level !== currentLevel) return false;
+      const kw = document.getElementById('searchInput').value.trim().toLowerCase();
+      if (kw) {
+        const hay = `${entry.timestamp} ${entry.level} ${entry.message}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    }
+
+    function createRowElement(entry, index) {
+      const row = document.createElement('div');
+      row.className = `log-row lv-${escapeHtml(entry.level || 'INFO')}`;
+      row.innerHTML = `
+        <span class="log-ln">${index}</span>
+        <span class="log-ts">${escapeHtml(entry.timestamp)}</span>
+        <span class="log-lv">${escapeHtml(entry.level || 'INFO')}</span>
+        <span class="log-msg">${escapeHtml(entry.message)}</span>
+      `;
+      return row;
+    }
+
+    function scrollToBottomIfNeeded() {
+      if (!document.getElementById('chkAutoScroll').checked) return;
+      const vp = document.getElementById('viewport');
+      vp.scrollTop = vp.scrollHeight;
+    }
+
+    function renderAll() {
+      updateLevelCounts();
+      const vp = document.getElementById('viewport');
+      const filtered = allEntries
+        .map((e, i) => ({ entry: e, lineNo: i + 1 }))
+        .filter((x) => matchesFilter(x.entry));
+
+      document.getElementById('countSummary').textContent =
+        `显示 ${filtered.length} / 共 ${allEntries.length} 行 · 按 Esc 关闭窗口`;
+
+      if (filtered.length === 0) {
+        vp.innerHTML = allEntries.length === 0
+          ? '<div class="empty-state"><div>暂无同步日志</div><div>可点击右上角「立即同步」触发一次 WebDAV 同步并实时查看输出</div></div>'
+          : '<div class="empty-state">当前筛选条件下没有匹配的日志记录</div>';
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      for (const item of filtered) {
+        frag.appendChild(createRowElement(item.entry, item.lineNo));
+      }
+      vp.innerHTML = '';
+      vp.appendChild(frag);
+      scrollToBottomIfNeeded();
+    }
+
+    function appendOne(entry) {
+      allEntries.push(entry);
+      if (allEntries.length > 2000) {
+        allEntries = allEntries.slice(-2000);
+        renderAll();
+        return;
+      }
+      updateLevelCounts();
+      const vp = document.getElementById('viewport');
+      if (matchesFilter(entry)) {
+        if (vp.querySelector('.empty-state')) vp.innerHTML = '';
+        vp.appendChild(createRowElement(entry, allEntries.length));
+        scrollToBottomIfNeeded();
+      }
+      const visibleCount = vp.querySelectorAll('.log-row').length;
+      document.getElementById('countSummary').textContent =
+        `显示 ${visibleCount} / 共 ${allEntries.length} 行 · 按 Esc 关闭窗口`;
+    }
+
+    document.getElementById('levelTabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.lv-btn');
+      if (!btn) return;
+      currentLevel = btn.dataset.level;
+      document.querySelectorAll('.lv-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      renderAll();
+    });
+
+    document.getElementById('searchInput').oninput = renderAll;
+
+    document.getElementById('chkWrap').onchange = (e) => {
+      document.getElementById('viewport').classList.toggle('nowrap', !e.target.checked);
+    };
+
+    document.getElementById('btnSyncNow').onclick = async () => {
+      if (isSyncing) return;
+      await window.webdavLogViewer.triggerSync();
+    };
+
+    document.getElementById('btnCopy').onclick = async () => {
+      const lines = allEntries.filter(matchesFilter).map((e) => e.raw || `[${e.timestamp}] [${e.level}] ${e.message}`);
+      if (!lines.length) {
+        showToast('当前没有可复制的日志');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(lines.join('\n'));
+        showToast(`已复制 ${lines.length} 行日志`);
+      } catch {
+        showToast('复制失败，请手动选中复制');
+      }
+    };
+
+    document.getElementById('btnReveal').onclick = async () => {
+      const ok = await window.webdavLogViewer.revealLogFile();
+      if (!ok) showToast('日志文件尚未生成');
+    };
+
+    document.getElementById('btnClear').onclick = async () => {
+      await window.webdavLogViewer.clearLogs();
+      allEntries = [];
+      renderAll();
+      showToast('已清空日志');
+    };
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        window.webdavLogViewer.closeWindow();
+      }
+    });
+
+    async function init() {
+      const data = await window.webdavLogViewer.getInitData();
+      allEntries = Array.isArray(data.entries) ? data.entries : [];
+      document.getElementById('filePathText').textContent = `日志文件：${data.filePath || '-'}`;
+      updateSyncUi(Boolean(data.isSyncing));
+      renderAll();
+
+      window.webdavLogViewer.onLogAppend((entry) => appendOne(entry));
+      window.webdavLogViewer.onSyncState((syncing) => updateSyncUi(syncing));
+    }
+
+    init();
+  </script>
+</body>
+</html>

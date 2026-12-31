@@ -1,0 +1,168 @@
+{
+  "id": "vnite-plugin-webdav-sync",
+  "name": "WebDAV 同步",
+  "version": "1.1.0",
+  "description": "基于标准 WebDAV 的多端同步插件，支持三方合并（timers 去重并集不互盖时长）、历史快照与可选轻量模式（默认仅同步纯文本，关闭后按 SHA-256 去重同步封面/背景等媒体附件）。",
+  "author": "Madao-1639",
+  "license": "MIT",
+  "homepage": "https://github.com/Madao-1639/vnite-plugin-webdav-sync",
+  "repo": {
+    "owner": "Madao-1639",
+    "name": "vnite-plugin-webdav-sync"
+  },
+  "vniteVersion": "4.0.0",
+  "main": "index.js",
+  "category": "common",
+  "keywords": [
+    "webdav",
+    "sync",
+    "backup",
+    "cloud"
+  ],
+  "configuration": [
+    {
+      "id": "enabled",
+      "title": "启用 WebDAV 同步",
+      "description": "开启后将按配置自动与远端 WebDAV 同步游戏库数据。建议关闭 Vnite 官方云同步以免双通道冲突。",
+      "type": "boolean",
+      "default": false,
+      "controlOptions": {
+        "controlType": "switch"
+      }
+    },
+    {
+      "id": "liteMode",
+      "title": "轻量模式（仅同步纯文本，跳过图片附件）",
+      "description": "默认开启：仅同步游戏清单、元数据、状态、游玩时段、评分与合集（单文件几百 KB，极省流量）。关闭后将额外按 SHA-256 去重同步封面/背景/图标/Logo 等媒体图片。",
+      "type": "boolean",
+      "default": true,
+      "controlOptions": {
+        "controlType": "switch"
+      }
+    },
+    {
+      "id": "syncPluginConfigs",
+      "title": "同步兼容插件配置（AES-256 加密）",
+      "description": "开启后将使用 WebDAV 密码派生密钥加密同步已接入插件的配置与密钥（如 Bangumi 同步的 Access Token）到独立的 plugin-configs.enc.json。",
+      "type": "boolean",
+      "default": false,
+      "controlOptions": {
+        "controlType": "switch"
+      }
+    },
+    {
+      "id": "serverUrl",
+      "title": "WebDAV 服务器地址",
+      "description": "支持任意标准 WebDAV 服务（如坚果云、Nextcloud、AList、NAS 等），默认示例为坚果云地址。",
+      "type": "string",
+      "default": "https://dav.jianguoyun.com/dav/",
+      "controlOptions": {
+        "controlType": "input",
+        "inputType": "url",
+        "placeholder": "https://dav.jianguoyun.com/dav/"
+      }
+    },
+    {
+      "id": "username",
+      "title": "用户名 / 账号",
+      "description": "WebDAV 登录用户名或邮箱",
+      "type": "string",
+      "default": "",
+      "controlOptions": {
+        "controlType": "input",
+        "inputType": "text",
+        "placeholder": "your-account@example.com"
+      }
+    },
+    {
+      "id": "password",
+      "title": "密码 / 应用专用密码",
+      "description": "WebDAV 登录密码（若使用坚果云等网盘，请填写安全选项中生成的第三方应用专用密码）。",
+      "type": "string",
+      "default": "",
+      "controlOptions": {
+        "controlType": "input",
+        "inputType": "password",
+        "placeholder": "输入 WebDAV 密码"
+      }
+    },
+    {
+      "id": "remotePath",
+      "title": "远端同步目录",
+      "description": "WebDAV 下的子目录名（会自动创建），例如 vnite-sync",
+      "type": "string",
+      "default": "vnite-sync",
+      "controlOptions": {
+        "controlType": "input",
+        "inputType": "text",
+        "placeholder": "vnite-sync"
+      }
+    },
+    {
+      "id": "syncOnStartup",
+      "title": "启动时自动同步",
+      "description": "Vnite 启动 5 秒后自动执行一次双向合并同步。",
+      "type": "boolean",
+      "default": true,
+      "controlOptions": {
+        "controlType": "switch"
+      }
+    },
+    {
+      "id": "syncOnGameStop",
+      "title": "退出游戏后自动同步",
+      "description": "每次结束游玩并记录时长后自动将变更同步到 WebDAV。",
+      "type": "boolean",
+      "default": true,
+      "controlOptions": {
+        "controlType": "switch"
+      }
+    },
+    {
+      "id": "syncIntervalMinutes",
+      "title": "定时同步间隔（分钟）",
+      "description": "设为 0 表示关闭后台定时同步（推荐 15~30 分钟）。",
+      "type": "number",
+      "default": 15,
+      "controlOptions": {
+        "controlType": "input",
+        "min": 0,
+        "max": 1440,
+        "step": 5
+      }
+    },
+    {
+      "id": "keepSnapshots",
+      "title": "远端历史快照保留份数",
+      "description": "每次推送变更前在远端 snapshots/ 保留旧快照的份数，设为 0 关闭快照。",
+      "type": "number",
+      "default": 5,
+      "controlOptions": {
+        "controlType": "input",
+        "min": 0,
+        "max": 30,
+        "step": 1
+      }
+    },
+    {
+      "id": "syncNow",
+      "title": "立即手动同步一次",
+      "description": "打开此开关后将在数秒内立即执行一次双向同步，完成后开关自动复位。",
+      "type": "boolean",
+      "default": false,
+      "controlOptions": {
+        "controlType": "switch"
+      }
+    },
+    {
+      "id": "openLogViewer",
+      "title": "查看同步日志",
+      "description": "打开此开关将弹出独立日志查看器窗口（支持实时查看、按级别筛选、搜索、复制与定位 .log 文件），开关会自动复原。",
+      "type": "boolean",
+      "default": false,
+      "controlOptions": {
+        "controlType": "switch"
+      }
+    }
+  ]
+}
