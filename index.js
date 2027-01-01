@@ -349,12 +349,15 @@ async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIn
   const ensureAttDirReady = async () => {
     if (attDirReady) return
     attDirReady = true
+    writeLog('INFO', '正在读取远端图片附件目录索引...')
     await client.ensureDir(attDir)
     try {
       for (const f of await client.listFiles(attDir)) {
         if (f.endsWith('.webp')) knownRemoteHashes.add(f.slice(0, -5))
       }
+      writeLog('INFO', `远端已有 ${knownRemoteHashes.size} 个去重图片附件`)
     } catch {
+      writeLog('WARN', '远端附件目录列举受限，将回退为逐文件检查')
       // Fallback to per-file HEAD check if PROPFIND is restricted
     }
   }
@@ -372,14 +375,35 @@ async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIn
     return false
   }
 
+  const gameIds = Object.keys(nextState.games || {})
+  const totalGames = gameIds.length
+  let scannedGames = 0
   let uploadedMedia = 0
   let downloadedMedia = 0
   let indexChanged = false
+  let lastProgressAt = Date.now()
+  const PROGRESS_INTERVAL_MS = 2500
 
-  for (const gameId of Object.keys(nextState.games || {})) {
+  if (totalGames > 0) {
+    writeLog('INFO', `开始检查图片附件（共 ${totalGames} 部游戏）...`)
+  }
+
+  const maybeReportProgress = (currentTitle, force = false) => {
+    const now = Date.now()
+    if (!force && now - lastProgressAt < PROGRESS_INTERVAL_MS) return
+    lastProgressAt = now
+    const titleNote = currentTitle ? ` | 当前：${currentTitle}` : ''
+    writeLog(
+      'INFO',
+      `图片附件进度：已扫描 ${scannedGames}/${totalGames} 部 | 上传 ${uploadedMedia} / 下载 ${downloadedMedia}${titleNote}`
+    )
+  }
+
+  for (const gameId of gameIds) {
     const remoteEntry = mediaIndex[gameId] || {}
     const baseEntry = baseMediaIndex?.[gameId] || {}
     const nextEntry = { ...remoteEntry }
+    const gameTitle = nextState.games?.[gameId]?.name || gameId
 
     for (const type of MEDIA_TYPES) {
       const localBuf = await pluginApi.GameDB.getGameImage(gameId, type, 'buffer')
@@ -390,6 +414,7 @@ async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIn
       if (localHash && !remoteHash) {
         if (await uploadBlobIfMissing(localHash, localBuf)) {
           uploadedMedia++
+          maybeReportProgress(gameTitle)
         }
         nextEntry[type] = localHash
         indexChanged = true
@@ -398,6 +423,7 @@ async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIn
         if (blobBuf && blobBuf.length > 0) {
           await pluginApi.GameDB.setGameImage(gameId, type, blobBuf)
           downloadedMedia++
+          maybeReportProgress(gameTitle)
         }
       } else if (localHash && remoteHash && localHash !== remoteHash) {
         // 3-way check: if only remote changed since base, pull remote image instead of overwriting it
@@ -406,10 +432,12 @@ async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIn
           if (blobBuf && blobBuf.length > 0) {
             await pluginApi.GameDB.setGameImage(gameId, type, blobBuf)
             downloadedMedia++
+            maybeReportProgress(gameTitle)
           }
         } else {
           if (await uploadBlobIfMissing(localHash, localBuf)) {
             uploadedMedia++
+            maybeReportProgress(gameTitle)
           }
           nextEntry[type] = localHash
           indexChanged = true
@@ -420,6 +448,9 @@ async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIn
     if (Object.keys(nextEntry).length > 0) {
       mediaIndex[gameId] = nextEntry
     }
+
+    scannedGames++
+    maybeReportProgress(gameTitle)
   }
 
   for (const gameId of Object.keys(mediaIndex)) {
@@ -569,6 +600,7 @@ async function runSync(reason = 'manual') {
 
   isSyncing = true
   broadcastSyncState(true)
+  const syncStartedAt = Date.now()
   const modeLabel = cfg.liteMode ? '轻量' : '完整含图'
   writeLog('INFO', `=== 开始同步 (触发:${reason} / 模式:${modeLabel}) ===`)
 
@@ -577,9 +609,17 @@ async function runSync(reason = 'manual') {
     const client = new WebDAVClient({
       serverUrl: cfg.serverUrl,
       username: cfg.username,
-      password: cfg.password
+      password: cfg.password,
+      onRetry({ method, relPath, status, attempt, maxRetries, delayMs }) {
+        const sec = (delayMs / 1000).toFixed(1)
+        writeLog(
+          'WARN',
+          `WebDAV 服务端限流或繁忙（HTTP ${status}，${method} ${relPath}），${sec}s 后进行第 ${attempt}/${maxRetries} 次重试...`
+        )
+      }
     })
 
+    writeLog('INFO', `正在连接 WebDAV 并检查远端目录 /${cfg.remotePath} ...`)
     await client.ensureDir(cfg.remotePath)
     const scopeKey = `${cfg.serverUrl}|${cfg.remotePath}`
     const stateFile = `${cfg.remotePath}/sync-state.json`
@@ -593,6 +633,7 @@ async function runSync(reason = 'manual') {
     let mediaStats = { uploadedMedia: 0, downloadedMedia: 0 }
 
     while (retries >= 0) {
+      writeLog('INFO', '正在读取本地游戏库并拉取远端同步状态...')
       const [localGamesFull, localCollectionsFull, baseState, cachedEtagMeta] = await Promise.all([
         pluginApi.GameDB.getAllGames(),
         pluginApi.GameDB.getAllCollections(),
@@ -612,6 +653,16 @@ async function runSync(reason = 'manual') {
         ? baseState
         : (remoteRes.exists ? remoteRes.data : null)
 
+      const localGameCount = Object.keys(localGamesFull || {}).length
+      if (remoteRes.notModified) {
+        writeLog('INFO', `远端状态未变更 (304)，本地共 ${localGameCount} 部游戏，正在比对本地变更...`)
+      } else if (remoteRes.exists && remoteRes.data) {
+        const remoteGameCount = Object.keys(remoteRes.data.games || {}).length
+        writeLog('INFO', `已拉取远端状态（远端 ${remoteGameCount} 部 / 本地 ${localGameCount} 部），正在三方合并...`)
+      } else {
+        writeLog('INFO', `远端尚无历史同步文件，本地共 ${localGameCount} 部游戏，准备首次上传...`)
+      }
+
       const result = mergeStates({
         localGamesFull,
         localCollectionsFull,
@@ -620,14 +671,22 @@ async function runSync(reason = 'manual') {
         deviceId
       })
 
-      const localWriteCount = Object.keys(result.toWriteLocalGames).length
+      const localWriteEntries = Object.entries(result.toWriteLocalGames)
+      const localWriteCount = localWriteEntries.length
       const localDeleteCount = result.toDeleteLocalGames.length
       if (localWriteCount > 0 || localDeleteCount > 0) {
         writeLog('SYNC', `↓ 写入本地游戏变更：更新 ${localWriteCount} / 删除 ${localDeleteCount}`)
       }
 
-      for (const [id, doc] of Object.entries(result.toWriteLocalGames)) {
+      let writtenLocal = 0
+      let lastLocalProgressAt = Date.now()
+      for (const [id, doc] of localWriteEntries) {
         await pluginApi.GameDB.setGame(id, doc)
+        writtenLocal++
+        if (localWriteCount >= 20 && writtenLocal < localWriteCount && Date.now() - lastLocalProgressAt >= 2500) {
+          lastLocalProgressAt = Date.now()
+          writeLog('INFO', `↓ 正在写入本地游戏变更：${writtenLocal}/${localWriteCount}...`)
+        }
       }
       for (const id of result.toDeleteLocalGames) {
         await pluginApi.GameDB.removeGame(id)
@@ -657,7 +716,9 @@ async function runSync(reason = 'manual') {
           downloadedMedia: mediaRes.downloadedMedia
         }
         if (mediaRes.uploadedMedia > 0 || mediaRes.downloadedMedia > 0) {
-          writeLog('SYNC', `图片附件同步：上传 ${mediaRes.uploadedMedia} / 下载 ${mediaRes.downloadedMedia}`)
+          writeLog('SYNC', `图片附件同步完成：上传 ${mediaRes.uploadedMedia} / 下载 ${mediaRes.downloadedMedia}`)
+        } else {
+          writeLog('INFO', '图片附件检查完成，无需上传或下载')
         }
       } else if (Object.keys(prevRemoteMedia).length > 0) {
         result.nextState.mediaIndex = prevRemoteMedia
@@ -672,11 +733,13 @@ async function runSync(reason = 'manual') {
         }
 
         if (effectiveRemoteState && cfg.keepSnapshots > 0 && (!currentEtag || snapshotTakenForEtag !== currentEtag)) {
+          writeLog('INFO', '正在备份远端历史快照...')
           await rotateSnapshots(client, cfg.remotePath, effectiveRemoteState, cfg.keepSnapshots)
           snapshotTakenForEtag = currentEtag
         }
 
         try {
+          writeLog('INFO', `正在上传最新游戏库状态到 ${stateFile} ...`)
           const putRes = await client.putJson(stateFile, result.nextState, {
             etag: unchangedAfter412 ? undefined : (currentEtag || undefined)
           })
@@ -708,6 +771,7 @@ async function runSync(reason = 'manual') {
     let pluginCfgNote = ''
     if (cfg.syncPluginConfigs) {
       try {
+        writeLog('INFO', '正在检查加密插件配置同步...')
         const pRes = await syncEncryptedPluginConfigs(client, cfg, scopeKey)
         if (pRes.uploaded || pRes.applied > 0) {
           pluginCfgNote = ` | 加密插件配置:${pRes.uploaded ? '已上传' : ''}${pRes.uploaded && pRes.applied > 0 ? '/' : ''}${pRes.applied > 0 ? `已应用${pRes.applied}项` : ''}`
@@ -725,9 +789,10 @@ async function runSync(reason = 'manual') {
       const hitNote = remoteNotModified && uploaded === 0 && downloaded === 0 && merged === 0
         ? '（远端 304 未变更）'
         : ''
+      const elapsedSec = ((Date.now() - syncStartedAt) / 1000).toFixed(1)
       writeLog(
         'OK',
-        `完成${hitNote}：共 ${totalGames} 部 | 上传 ${uploaded} / 拉取 ${downloaded} / 合并 ${merged}${mediaNote}${pluginCfgNote}`
+        `完成${hitNote}：共 ${totalGames} 部 | 上传 ${uploaded} / 拉取 ${downloaded} / 合并 ${merged}${mediaNote}${pluginCfgNote} | 耗时 ${elapsedSec}s`
       )
     }
   } catch (err) {

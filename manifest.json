@@ -1,7 +1,7 @@
 {
   "id": "vnite-plugin-webdav-sync",
   "name": "WebDAV 同步",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "基于标准 WebDAV 的多端同步插件，支持三方合并（timers 去重并集不互盖时长）、历史快照与可选轻量模式（默认仅同步纯文本，关闭后按 SHA-256 去重同步封面/背景等媒体附件）。",
   "author": "Madao-1639",
   "license": "MIT",

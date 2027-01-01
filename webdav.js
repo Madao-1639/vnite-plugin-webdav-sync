@@ -32,11 +32,12 @@ function getParentDir(relPath) {
 }
 
 class WebDAVClient {
-  constructor({ serverUrl, username, password, maxRetries = 4 }) {
+  constructor({ serverUrl, username, password, maxRetries = 4, onRetry = null }) {
     if (!serverUrl) throw new Error('WebDAV serverUrl 不能为空')
     this.baseUrl = serverUrl.endsWith('/') ? serverUrl : `${serverUrl}/`
     this.authHeader = 'Basic ' + Buffer.from(`${username}:${password}`, 'utf-8').toString('base64')
     this.maxRetries = maxRetries
+    this.onRetry = typeof onRetry === 'function' ? onRetry : null
   }
 
   resolveUrl(relPath) {
@@ -73,6 +74,20 @@ class WebDAVClient {
         const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
           ? retryAfter * 1000
           : Math.min(15000, 1000 * Math.pow(2, attempt))
+        if (this.onRetry) {
+          try {
+            this.onRetry({
+              method,
+              relPath,
+              status: res.status,
+              attempt,
+              maxRetries: this.maxRetries,
+              delayMs
+            })
+          } catch {
+            // ignore callback errors
+          }
+        }
         await sleep(delayMs)
         continue
       }
