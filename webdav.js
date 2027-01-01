@@ -2,6 +2,23 @@
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/**
+ * Filter and normalize an ETag for strict If-Match strong comparison (RFC 9110).
+ * Returns null if the ETag is missing, weak (W/...), or polluted by content-encoding suffixes
+ * (e.g. Apache mod_deflate "-gzip" / "-br" / "-deflate").
+ */
+function normalizeStrongEtag(etag) {
+  if (!etag || typeof etag !== 'string') return null
+  const trimmed = etag.trim()
+  if (!trimmed) return null
+  if (/^w\//i.test(trimmed)) return null
+  if (/(?:-gzip|-br|-deflate)"?$/i.test(trimmed)) return null
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    return trimmed
+  }
+  return `"${trimmed.replace(/^"+|"+$/g, '')}"`
+}
+
 class WebDAVClient {
   constructor({ serverUrl, username, password, maxRetries = 4 }) {
     if (!serverUrl) throw new Error('WebDAV serverUrl 不能为空')
@@ -71,7 +88,12 @@ class WebDAVClient {
   }
 
   async getJson(relPath) {
-    const res = await this.request('GET', relPath, { allowStatuses: [404] })
+    // Request identity encoding so servers/proxies (e.g. Apache mod_deflate, Nginx gzip)
+    // return the canonical strong ETag instead of a weak or "-gzip" suffixed ETag.
+    const res = await this.request('GET', relPath, {
+      headers: { 'Accept-Encoding': 'identity' },
+      allowStatuses: [404]
+    })
     if (res.status === 404) {
       return { exists: false, data: null, etag: null }
     }
@@ -85,8 +107,9 @@ class WebDAVClient {
 
   async putJson(relPath, data, { etag } = {}) {
     const headers = { 'Content-Type': 'application/json; charset=utf-8' }
-    if (etag) {
-      headers['If-Match'] = etag
+    const strongEtag = normalizeStrongEtag(etag)
+    if (strongEtag) {
+      headers['If-Match'] = strongEtag
     }
     const res = await this.request('PUT', relPath, {
       body: JSON.stringify(data, null, 2),
@@ -146,4 +169,4 @@ class WebDAVClient {
   }
 }
 
-module.exports = { WebDAVClient }
+module.exports = { WebDAVClient, normalizeStrongEtag }

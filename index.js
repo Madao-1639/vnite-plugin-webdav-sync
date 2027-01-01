@@ -381,7 +381,21 @@ async function syncEncryptedPluginConfigs(client, cfg) {
 
   if (remoteNeedsUpload || !remoteRes.exists) {
     const envelope = encryptJson(merged, cfg.password)
-    await client.putJson(encFile, envelope, { etag: remoteRes.etag || undefined })
+    try {
+      await client.putJson(encFile, envelope, { etag: remoteRes.etag || undefined })
+    } catch (err) {
+      if (err.code === 'ETAG_MISMATCH') {
+        const latestRes = await client.getJson(encFile)
+        if (latestRes.exists && latestRes.etag && latestRes.etag === remoteRes.etag) {
+          writeLog('WARN', '远端插件配置 ETag 未变化但服务端返回 412，降级为无 If-Match 写入')
+          await client.putJson(encFile, envelope)
+        } else {
+          throw err
+        }
+      } else {
+        throw err
+      }
+    }
     writeLog('SYNC', `↑ 已使用 AES-256-GCM 加密上传兼容插件配置（${pluginIds.length} 个：${pluginIds.join(', ')}）`)
     return { uploaded: true, applied: appliedIds.length }
   }
@@ -417,6 +431,8 @@ async function runSync(reason = 'manual') {
     const stateFile = `${cfg.remotePath}/sync-state.json`
 
     let retries = 2
+    let lastFailedEtag = null
+    let snapshotTakenForEtag = null
     let finalResult = null
     let mediaStats = { uploadedMedia: 0, downloadedMedia: 0 }
 
@@ -478,15 +494,26 @@ async function runSync(reason = 'manual') {
       }
 
       if (result.remoteChanged || mediaIndexChanged) {
-        if (remoteRes.exists && cfg.keepSnapshots > 0) {
-          await rotateSnapshots(client, cfg.remotePath, remoteRes.data, cfg.keepSnapshots)
+        const currentEtag = remoteRes.etag || null
+        const unchangedAfter412 = Boolean(lastFailedEtag && currentEtag && lastFailedEtag === currentEtag)
+        if (unchangedAfter412) {
+          writeLog('WARN', '远端 ETag 未变化但服务端拒绝 If-Match，本次降级为无 If-Match 覆盖写入')
         }
+
+        if (remoteRes.exists && cfg.keepSnapshots > 0 && (!currentEtag || snapshotTakenForEtag !== currentEtag)) {
+          await rotateSnapshots(client, cfg.remotePath, remoteRes.data, cfg.keepSnapshots)
+          snapshotTakenForEtag = currentEtag
+        }
+
         try {
-          await client.putJson(stateFile, result.nextState, { etag: remoteRes.etag || undefined })
+          await client.putJson(stateFile, result.nextState, {
+            etag: unchangedAfter412 ? undefined : (currentEtag || undefined)
+          })
           writeLog('SYNC', `↑ 已推送最新游戏库状态到 ${stateFile}`)
         } catch (err) {
           if (err.code === 'ETAG_MISMATCH' && retries > 0) {
             writeLog('WARN', '检测到远端 ETag 变更，重新拉取合并...')
+            lastFailedEtag = currentEtag
             retries--
             continue
           }
