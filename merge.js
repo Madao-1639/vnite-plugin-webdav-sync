@@ -452,8 +452,24 @@ function mergeStates({
         nextCols[id] = { data: localDoc, hash: localHash, updatedAt: nowIso }
         uploadedCount++
       } else {
+        const pickColField = (key) => {
+          const bh = baseData ? hashObj(baseData[key]) : null
+          const lh = hashObj(localDoc[key])
+          const rh = hashObj(remoteData[key])
+          if (lh === rh) return localDoc[key]
+          if (bh !== null) {
+            if (lh === bh && rh !== bh) return remoteData[key]
+            if (rh === bh && lh !== bh) return localDoc[key]
+          }
+          return (remoteEntry.updatedAt || '') > nowIso ? remoteData[key] : localDoc[key]
+        }
         const mergedCol = {
-          ...localDoc,
+          _id: localDoc._id,
+          name: pickColField('name'),
+          sort: pickColField('sort'),
+          sortBy: pickColField('sortBy'),
+          sortOrder: pickColField('sortOrder'),
+          secondarySort: pickColField('secondarySort'),
           games: Array.from(new Set([...(localDoc.games || []), ...(remoteData.games || [])]))
         }
         const mh = hashObj(mergedCol)

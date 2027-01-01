@@ -2,8 +2,11 @@
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// Process-level cache of remote directories already confirmed to exist (`${baseUrl}::${dir}`).
+const ensuredDirCache = new Set()
+
 /**
- * Filter and normalize an ETag for strict If-Match strong comparison (RFC 9110).
+ * Filter and normalize an ETag for strict If-Match / If-None-Match comparison (RFC 9110).
  * Returns null if the ETag is missing, weak (W/...), or polluted by content-encoding suffixes
  * (e.g. Apache mod_deflate "-gzip" / "-br" / "-deflate").
  */
@@ -17,6 +20,15 @@ function normalizeStrongEtag(etag) {
     return trimmed
   }
   return `"${trimmed.replace(/^"+|"+$/g, '')}"`
+}
+
+function getParentDir(relPath) {
+  const parts = String(relPath || '')
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .filter(Boolean)
+  if (parts.length <= 1) return ''
+  return parts.slice(0, -1).join('/')
 }
 
 class WebDAVClient {
@@ -72,7 +84,7 @@ class WebDAVClient {
     }
   }
 
-  async ensureDir(dirPath) {
+  async ensureDir(dirPath, { force = false } = {}) {
     const parts = String(dirPath || '')
       .replace(/^\/+|\/+$/g, '')
       .split('/')
@@ -80,29 +92,58 @@ class WebDAVClient {
     let current = ''
     for (const part of parts) {
       current = current ? `${current}/${part}` : part
+      const cacheKey = `${this.baseUrl}::${current}`
+      if (!force && ensuredDirCache.has(cacheKey)) {
+        continue
+      }
       // 201 Created, 405 Method Not Allowed (already exists), 301/409
       await this.request('MKCOL', `${current}/`, {
         allowStatuses: [200, 201, 204, 301, 405]
       })
+      ensuredDirCache.add(cacheKey)
     }
   }
 
-  async getJson(relPath) {
+  invalidateDirCache(dirPath) {
+    const clean = String(dirPath || '').replace(/^\/+|\/+$/g, '')
+    if (!clean) return
+    const prefix = `${this.baseUrl}::${clean}`
+    for (const key of Array.from(ensuredDirCache)) {
+      if (key === prefix || key.startsWith(`${prefix}/`)) {
+        ensuredDirCache.delete(key)
+      }
+    }
+  }
+
+  async getJson(relPath, { ifNoneMatch } = {}) {
     // Request identity encoding so servers/proxies (e.g. Apache mod_deflate, Nginx gzip)
     // return the canonical strong ETag instead of a weak or "-gzip" suffixed ETag.
+    const headers = { 'Accept-Encoding': 'identity' }
+    const strongIfNoneMatch = normalizeStrongEtag(ifNoneMatch)
+    if (strongIfNoneMatch) {
+      headers['If-None-Match'] = strongIfNoneMatch
+    }
     const res = await this.request('GET', relPath, {
-      headers: { 'Accept-Encoding': 'identity' },
-      allowStatuses: [404]
+      headers,
+      allowStatuses: [304, 404]
     })
+    if (res.status === 304) {
+      return {
+        exists: true,
+        notModified: true,
+        data: null,
+        etag: res.headers.get('etag') || strongIfNoneMatch
+      }
+    }
     if (res.status === 404) {
-      return { exists: false, data: null, etag: null }
+      return { exists: false, notModified: false, data: null, etag: null }
     }
     const text = await res.text()
     const etag = res.headers.get('etag')
     if (!text.trim()) {
-      return { exists: false, data: null, etag }
+      return { exists: false, notModified: false, data: null, etag }
     }
-    return { exists: true, data: JSON.parse(text), etag }
+    return { exists: true, notModified: false, data: JSON.parse(text), etag }
   }
 
   async putJson(relPath, data, { etag } = {}) {
@@ -111,11 +152,29 @@ class WebDAVClient {
     if (strongEtag) {
       headers['If-Match'] = strongEtag
     }
-    const res = await this.request('PUT', relPath, {
-      body: JSON.stringify(data, null, 2),
+    const body = JSON.stringify(data, null, 2)
+    let res = await this.request('PUT', relPath, {
+      body,
       headers,
-      allowStatuses: [412]
+      allowStatuses: [404, 409, 412]
     })
+    if (res.status === 404 || res.status === 409) {
+      const parentDir = getParentDir(relPath)
+      if (parentDir && ensuredDirCache.has(`${this.baseUrl}::${parentDir}`)) {
+        this.invalidateDirCache(parentDir)
+        await this.ensureDir(parentDir, { force: true })
+        res = await this.request('PUT', relPath, {
+          body,
+          headers,
+          allowStatuses: [412]
+        })
+      } else {
+        const text = await res.text().catch(() => '')
+        const err = new Error(`WebDAV PUT ${relPath} failed: HTTP ${res.status} ${text.slice(0, 200)}`)
+        err.status = res.status
+        throw err
+      }
+    }
     if (res.status === 412) {
       const err = new Error('WebDAV precondition failed (ETag mismatch): 远端在同步期间已更新')
       err.code = 'ETAG_MISMATCH'
@@ -162,11 +221,26 @@ class WebDAVClient {
   }
 
   async putBinary(relPath, buffer, contentType = 'application/octet-stream') {
-    await this.request('PUT', relPath, {
+    const headers = { 'Content-Type': contentType }
+    const res = await this.request('PUT', relPath, {
       body: buffer,
-      headers: { 'Content-Type': contentType }
+      headers,
+      allowStatuses: [404, 409]
     })
+    if (res.status === 404 || res.status === 409) {
+      const parentDir = getParentDir(relPath)
+      if (parentDir && ensuredDirCache.has(`${this.baseUrl}::${parentDir}`)) {
+        this.invalidateDirCache(parentDir)
+        await this.ensureDir(parentDir, { force: true })
+        await this.request('PUT', relPath, { body: buffer, headers })
+        return
+      }
+      const text = await res.text().catch(() => '')
+      const err = new Error(`WebDAV PUT ${relPath} failed: HTTP ${res.status} ${text.slice(0, 200)}`)
+      err.status = res.status
+      throw err
+    }
   }
 }
 
-module.exports = { WebDAVClient, normalizeStrongEtag }
+module.exports = { WebDAVClient, normalizeStrongEtag, ensuredDirCache }

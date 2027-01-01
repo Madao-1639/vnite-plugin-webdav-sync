@@ -10,13 +10,15 @@ function requireFresh(relPath) {
   return require(resolved)
 }
 
-const { WebDAVClient } = requireFresh('./webdav')
-const { mergeStates } = requireFresh('./merge')
+const { WebDAVClient, normalizeStrongEtag } = requireFresh('./webdav')
+const { mergeStates, hashObj } = requireFresh('./merge')
 const { FileLogger } = requireFresh('./logger')
 const { encryptJson, decryptJson, mergePluginConfigs } = requireFresh('./crypto-box')
 
 const STATE_KEY_BASE = 'state.baseState'
 const STATE_KEY_DEVICE_ID = 'state.deviceId'
+const STATE_KEY_REMOTE_ETAG = 'state.remoteEtag'
+const STATE_KEY_PLUGIN_CFG_ETAG = 'state.pluginCfgEtag'
 const MEDIA_TYPES = ['cover', 'background', 'icon', 'logo', 'wideCover']
 
 const IPC_GET_LOGS = 'webdav-sync:get-logs'
@@ -230,18 +232,37 @@ async function rotateSnapshots(client, remotePath, oldRemoteState, keepSnapshots
   }
 }
 
-async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIndex) {
+async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIndex, baseMediaIndex = {}) {
   const attDir = `${remotePath}/attachments`
-  await client.ensureDir(attDir)
-
   const mediaIndex = JSON.parse(JSON.stringify(remoteMediaIndex || {}))
   const knownRemoteHashes = new Set()
-  try {
-    for (const f of await client.listFiles(attDir)) {
-      if (f.endsWith('.webp')) knownRemoteHashes.add(f.slice(0, -5))
+  let attDirReady = false
+
+  // Lazy-init remote attachments dir & file list only when an upload is actually needed
+  const ensureAttDirReady = async () => {
+    if (attDirReady) return
+    attDirReady = true
+    await client.ensureDir(attDir)
+    try {
+      for (const f of await client.listFiles(attDir)) {
+        if (f.endsWith('.webp')) knownRemoteHashes.add(f.slice(0, -5))
+      }
+    } catch {
+      // Fallback to per-file HEAD check if PROPFIND is restricted
     }
-  } catch {
-    // Fallback to per-file HEAD check if PROPFIND is restricted
+  }
+
+  const uploadBlobIfMissing = async (localHash, localBuf) => {
+    await ensureAttDirReady()
+    const blobPath = `${attDir}/${localHash}.webp`
+    const alreadyExists =
+      knownRemoteHashes.has(localHash) || (await client.exists(blobPath))
+    if (!alreadyExists) {
+      await client.putBinary(blobPath, localBuf, 'image/webp')
+      knownRemoteHashes.add(localHash)
+      return true
+    }
+    return false
   }
 
   let uploadedMedia = 0
@@ -250,20 +271,17 @@ async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIn
 
   for (const gameId of Object.keys(nextState.games || {})) {
     const remoteEntry = mediaIndex[gameId] || {}
+    const baseEntry = baseMediaIndex?.[gameId] || {}
     const nextEntry = { ...remoteEntry }
 
     for (const type of MEDIA_TYPES) {
       const localBuf = await pluginApi.GameDB.getGameImage(gameId, type, 'buffer')
       const localHash = localBuf ? sha256Buffer(localBuf) : null
       const remoteHash = remoteEntry[type] || null
+      const baseHash = baseEntry[type] || null
 
       if (localHash && !remoteHash) {
-        const blobPath = `${attDir}/${localHash}.webp`
-        const alreadyExists =
-          knownRemoteHashes.has(localHash) || (await client.exists(blobPath))
-        if (!alreadyExists) {
-          await client.putBinary(blobPath, localBuf, 'image/webp')
-          knownRemoteHashes.add(localHash)
+        if (await uploadBlobIfMissing(localHash, localBuf)) {
           uploadedMedia++
         }
         nextEntry[type] = localHash
@@ -275,16 +293,20 @@ async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIn
           downloadedMedia++
         }
       } else if (localHash && remoteHash && localHash !== remoteHash) {
-        const blobPath = `${attDir}/${localHash}.webp`
-        const alreadyExists =
-          knownRemoteHashes.has(localHash) || (await client.exists(blobPath))
-        if (!alreadyExists) {
-          await client.putBinary(blobPath, localBuf, 'image/webp')
-          knownRemoteHashes.add(localHash)
-          uploadedMedia++
+        // 3-way check: if only remote changed since base, pull remote image instead of overwriting it
+        if (baseHash && localHash === baseHash && remoteHash !== baseHash) {
+          const blobBuf = await client.getBinary(`${attDir}/${remoteHash}.webp`)
+          if (blobBuf && blobBuf.length > 0) {
+            await pluginApi.GameDB.setGameImage(gameId, type, blobBuf)
+            downloadedMedia++
+          }
+        } else {
+          if (await uploadBlobIfMissing(localHash, localBuf)) {
+            uploadedMedia++
+          }
+          nextEntry[type] = localHash
+          indexChanged = true
         }
-        nextEntry[type] = localHash
-        indexChanged = true
       }
     }
 
@@ -307,7 +329,7 @@ async function syncMediaAttachments(client, remotePath, nextState, remoteMediaIn
  * Decoupled encrypted plugin config sync via Vnite eventBus.
  * Uses in-memory callbacks so plaintext secrets are never serialized into eventBus history/logs.
  */
-async function syncEncryptedPluginConfigs(client, cfg) {
+async function syncEncryptedPluginConfigs(client, cfg, scopeKey) {
   const requestId = crypto.randomBytes(8).toString('hex')
   const collectPromises = []
   const localMap = {}
@@ -333,8 +355,20 @@ async function syncEncryptedPluginConfigs(client, cfg) {
   )
   await Promise.all(collectPromises)
 
+  const localHash = hashObj(localMap)
+  const cachedMeta = await pluginApi.PluginDB.getValue(STATE_KEY_PLUGIN_CFG_ETAG, null)
+  const cachedEtag = cachedMeta && cachedMeta.scope === scopeKey ? cachedMeta.etag : null
+
   const encFile = `${cfg.remotePath}/plugin-configs.enc.json`
-  const remoteRes = await client.getJson(encFile)
+  let remoteRes = await client.getJson(encFile, { ifNoneMatch: cachedEtag || undefined })
+  if (remoteRes.notModified) {
+    if (cachedMeta && cachedMeta.localHash === localHash) {
+      return { uploaded: false, applied: 0, notModified: true }
+    }
+    // Local plugin configs changed while remote stayed at 304: fetch ciphertext to decrypt & merge
+    remoteRes = await client.getJson(encFile)
+  }
+
   let remoteMap = {}
   if (remoteRes.exists && remoteRes.data) {
     try {
@@ -379,16 +413,18 @@ async function syncEncryptedPluginConfigs(client, cfg) {
     writeLog('SYNC', `↓ 已解密并更新本机兼容插件配置：${appliedIds.join(', ')}`)
   }
 
+  const nextLocalHash = hashObj(merged)
   if (remoteNeedsUpload || !remoteRes.exists) {
     const envelope = encryptJson(merged, cfg.password)
+    let putRes = null
     try {
-      await client.putJson(encFile, envelope, { etag: remoteRes.etag || undefined })
+      putRes = await client.putJson(encFile, envelope, { etag: remoteRes.etag || undefined })
     } catch (err) {
       if (err.code === 'ETAG_MISMATCH') {
         const latestRes = await client.getJson(encFile)
         if (latestRes.exists && latestRes.etag && latestRes.etag === remoteRes.etag) {
           writeLog('WARN', '远端插件配置 ETag 未变化但服务端返回 412，降级为无 If-Match 写入')
-          await client.putJson(encFile, envelope)
+          putRes = await client.putJson(encFile, envelope)
         } else {
           throw err
         }
@@ -396,10 +432,20 @@ async function syncEncryptedPluginConfigs(client, cfg) {
         throw err
       }
     }
+    await pluginApi.PluginDB.setValue(STATE_KEY_PLUGIN_CFG_ETAG, {
+      scope: scopeKey,
+      etag: normalizeStrongEtag(putRes?.etag),
+      localHash: nextLocalHash
+    })
     writeLog('SYNC', `↑ 已使用 AES-256-GCM 加密上传兼容插件配置（${pluginIds.length} 个：${pluginIds.join(', ')}）`)
     return { uploaded: true, applied: appliedIds.length }
   }
 
+  await pluginApi.PluginDB.setValue(STATE_KEY_PLUGIN_CFG_ETAG, {
+    scope: scopeKey,
+    etag: normalizeStrongEtag(remoteRes.etag),
+    localHash: nextLocalHash
+  })
   return { uploaded: false, applied: appliedIds.length }
 }
 
@@ -428,27 +474,42 @@ async function runSync(reason = 'manual') {
     })
 
     await client.ensureDir(cfg.remotePath)
+    const scopeKey = `${cfg.serverUrl}|${cfg.remotePath}`
     const stateFile = `${cfg.remotePath}/sync-state.json`
 
     let retries = 2
+    let useConditionalGet = true
     let lastFailedEtag = null
     let snapshotTakenForEtag = null
+    let remoteNotModified = false
     let finalResult = null
     let mediaStats = { uploadedMedia: 0, downloadedMedia: 0 }
 
     while (retries >= 0) {
-      const [localGamesFull, localCollectionsFull, baseState, remoteRes] = await Promise.all([
+      const [localGamesFull, localCollectionsFull, baseState, cachedEtagMeta] = await Promise.all([
         pluginApi.GameDB.getAllGames(),
         pluginApi.GameDB.getAllCollections(),
         pluginApi.PluginDB.getValue(STATE_KEY_BASE, null),
-        client.getJson(stateFile)
+        pluginApi.PluginDB.getValue(STATE_KEY_REMOTE_ETAG, null)
       ])
+      const cachedStateEtag =
+        useConditionalGet && baseState && cachedEtagMeta && cachedEtagMeta.scope === scopeKey
+          ? cachedEtagMeta.etag
+          : null
+
+      const remoteRes = await client.getJson(stateFile, {
+        ifNoneMatch: cachedStateEtag || undefined
+      })
+      remoteNotModified = Boolean(remoteRes.notModified)
+      const effectiveRemoteState = remoteRes.notModified
+        ? baseState
+        : (remoteRes.exists ? remoteRes.data : null)
 
       const result = mergeStates({
         localGamesFull,
         localCollectionsFull,
         baseState,
-        remoteState: remoteRes.exists ? remoteRes.data : null,
+        remoteState: effectiveRemoteState,
         deviceId
       })
 
@@ -472,13 +533,15 @@ async function runSync(reason = 'manual') {
       }
 
       let mediaIndexChanged = false
-      const prevRemoteMedia = remoteRes.exists ? remoteRes.data.mediaIndex || {} : {}
+      const prevRemoteMedia = effectiveRemoteState?.mediaIndex || {}
+      const baseMediaIndex = baseState?.mediaIndex || {}
       if (!cfg.liteMode) {
         const mediaRes = await syncMediaAttachments(
           client,
           cfg.remotePath,
           result.nextState,
-          prevRemoteMedia
+          prevRemoteMedia,
+          baseMediaIndex
         )
         result.nextState.mediaIndex = mediaRes.mediaIndex
         mediaIndexChanged = mediaRes.indexChanged
@@ -493,6 +556,7 @@ async function runSync(reason = 'manual') {
         result.nextState.mediaIndex = prevRemoteMedia
       }
 
+      let nextCachedEtag = normalizeStrongEtag(remoteRes.etag)
       if (result.remoteChanged || mediaIndexChanged) {
         const currentEtag = remoteRes.etag || null
         const unchangedAfter412 = Boolean(lastFailedEtag && currentEtag && lastFailedEtag === currentEtag)
@@ -500,20 +564,22 @@ async function runSync(reason = 'manual') {
           writeLog('WARN', '远端 ETag 未变化但服务端拒绝 If-Match，本次降级为无 If-Match 覆盖写入')
         }
 
-        if (remoteRes.exists && cfg.keepSnapshots > 0 && (!currentEtag || snapshotTakenForEtag !== currentEtag)) {
-          await rotateSnapshots(client, cfg.remotePath, remoteRes.data, cfg.keepSnapshots)
+        if (effectiveRemoteState && cfg.keepSnapshots > 0 && (!currentEtag || snapshotTakenForEtag !== currentEtag)) {
+          await rotateSnapshots(client, cfg.remotePath, effectiveRemoteState, cfg.keepSnapshots)
           snapshotTakenForEtag = currentEtag
         }
 
         try {
-          await client.putJson(stateFile, result.nextState, {
+          const putRes = await client.putJson(stateFile, result.nextState, {
             etag: unchangedAfter412 ? undefined : (currentEtag || undefined)
           })
+          nextCachedEtag = normalizeStrongEtag(putRes?.etag)
           writeLog('SYNC', `↑ 已推送最新游戏库状态到 ${stateFile}`)
         } catch (err) {
           if (err.code === 'ETAG_MISMATCH' && retries > 0) {
             writeLog('WARN', '检测到远端 ETag 变更，重新拉取合并...')
             lastFailedEtag = currentEtag
+            useConditionalGet = false
             retries--
             continue
           }
@@ -521,7 +587,13 @@ async function runSync(reason = 'manual') {
         }
       }
 
-      await pluginApi.PluginDB.setValue(STATE_KEY_BASE, result.nextState)
+      if (!remoteNotModified || result.remoteChanged || mediaIndexChanged || localWriteCount > 0 || localDeleteCount > 0) {
+        await pluginApi.PluginDB.setValue(STATE_KEY_BASE, result.nextState)
+      }
+      await pluginApi.PluginDB.setValue(STATE_KEY_REMOTE_ETAG, {
+        scope: scopeKey,
+        etag: nextCachedEtag
+      })
       finalResult = result
       break
     }
@@ -529,7 +601,7 @@ async function runSync(reason = 'manual') {
     let pluginCfgNote = ''
     if (cfg.syncPluginConfigs) {
       try {
-        const pRes = await syncEncryptedPluginConfigs(client, cfg)
+        const pRes = await syncEncryptedPluginConfigs(client, cfg, scopeKey)
         if (pRes.uploaded || pRes.applied > 0) {
           pluginCfgNote = ` | 加密插件配置:${pRes.uploaded ? '已上传' : ''}${pRes.uploaded && pRes.applied > 0 ? '/' : ''}${pRes.applied > 0 ? `已应用${pRes.applied}项` : ''}`
         }
@@ -543,9 +615,12 @@ async function runSync(reason = 'manual') {
       const mediaNote = cfg.liteMode
         ? ''
         : ` | 图片上传 ${mediaStats.uploadedMedia} / 下载 ${mediaStats.downloadedMedia}`
+      const hitNote = remoteNotModified && uploaded === 0 && downloaded === 0 && merged === 0
+        ? '（远端 304 未变更）'
+        : ''
       writeLog(
         'OK',
-        `完成：共 ${totalGames} 部 | 上传 ${uploaded} / 拉取 ${downloaded} / 合并 ${merged}${mediaNote}${pluginCfgNote}`
+        `完成${hitNote}：共 ${totalGames} 部 | 上传 ${uploaded} / 拉取 ${downloaded} / 合并 ${merged}${mediaNote}${pluginCfgNote}`
       )
     }
   } catch (err) {
