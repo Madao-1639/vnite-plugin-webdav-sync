@@ -3,8 +3,9 @@
 const fs = require('fs')
 const path = require('path')
 
-const SETTINGS_ENTRY_ID = 'webdav-sync-settings-log-entry'
-const SETTINGS_STYLE_ID = 'webdav-sync-settings-log-style'
+const SETTINGS_SYNC_ENTRY_ID = 'webdav-sync-settings-sync-entry'
+const SETTINGS_LOG_ENTRY_ID = 'webdav-sync-settings-log-entry'
+const SETTINGS_STYLE_ID = 'webdav-sync-settings-style'
 const OVERLAY_HOST_ID = 'webdav-sync-log-overlay-host'
 
 function buildCollectHostThemeExpr() {
@@ -74,16 +75,18 @@ function buildCollectHostThemeExpr() {
 }
 
 function buildMountSettingsLogButtonScript(options) {
-  const { ipcOpenChannel } = options
+  const { ipcOpenChannel, ipcTriggerSyncChannel } = options
   return `(() => {
-    const ENTRY_ID = ${JSON.stringify(SETTINGS_ENTRY_ID)};
+    const SYNC_ENTRY_ID = ${JSON.stringify(SETTINGS_SYNC_ENTRY_ID)};
+    const LOG_ENTRY_ID = ${JSON.stringify(SETTINGS_LOG_ENTRY_ID)};
     const STYLE_ID = ${JSON.stringify(SETTINGS_STYLE_ID)};
     const OVERLAY_ID = ${JSON.stringify(OVERLAY_HOST_ID)};
     const IPC_OPEN = ${JSON.stringify(ipcOpenChannel)};
+    const IPC_SYNC = ${JSON.stringify(ipcTriggerSyncChannel)};
     const CONFIG_TITLES = [
       '启用 WebDAV 同步',
       'WebDAV 服务器地址',
-      '立即手动同步一次'
+      '远端同步目录'
     ];
 
     if (window.__webdavSyncSettingsInstalled) {
@@ -92,12 +95,13 @@ function buildMountSettingsLogButtonScript(options) {
     }
     window.__webdavSyncSettingsInstalled = true;
 
-    const invokeOpen = () => {
+    const invokeIpc = (channel) => {
       try {
         if (window.electron && window.electron.ipcRenderer && typeof window.electron.ipcRenderer.invoke === 'function') {
-          window.electron.ipcRenderer.invoke(IPC_OPEN).catch(() => {});
+          return window.electron.ipcRenderer.invoke(channel).catch(() => {});
         }
       } catch {}
+      return Promise.resolve();
     };
 
     const ensureStyle = () => {
@@ -105,7 +109,7 @@ function buildMountSettingsLogButtonScript(options) {
       const style = document.createElement('style');
       style.id = STYLE_ID;
       style.textContent = \`
-        #\${ENTRY_ID}.vn-log-settings-fallback {
+        .webdav-sync-settings-fallback {
           box-sizing: border-box;
           width: 100%;
           display: flex;
@@ -118,7 +122,7 @@ function buildMountSettingsLogButtonScript(options) {
           background: rgba(128, 128, 128, 0.06);
           font: inherit;
         }
-        #\${ENTRY_ID} .vn-log-settings-btn-fallback {
+        .webdav-sync-settings-btn-fallback {
           cursor: pointer;
           font: inherit;
           font-size: 13px;
@@ -129,9 +133,15 @@ function buildMountSettingsLogButtonScript(options) {
           background: transparent;
           color: inherit;
         }
+        .webdav-sync-settings-btn-fallback:disabled {
+          opacity: 0.5;
+          cursor: not-allowed;
+        }
       \`;
       (document.head || document.documentElement).appendChild(style);
     };
+
+    const isOursId = (id) => id === SYNC_ENTRY_ID || id === LOG_ENTRY_ID;
 
     const hitsTitle = (text) => {
       let c = 0;
@@ -154,13 +164,13 @@ function buildMountSettingsLogButtonScript(options) {
 
     const findDialogButtonSample = (dialog) => {
       const btns = Array.from(dialog.querySelectorAll('button')).filter((btn) => {
-        if (btn.closest('#' + ENTRY_ID)) return false;
+        if (btn.closest('#' + SYNC_ENTRY_ID) || btn.closest('#' + LOG_ENTRY_ID)) return false;
         if (!isStaticFlowButton(btn)) return false;
         return /^(取消|Cancel)$/i.test((btn.textContent || '').trim());
       });
       if (btns.length) return btns[0];
       const fallback = Array.from(dialog.querySelectorAll('button')).filter((btn) => {
-        if (btn.closest('#' + ENTRY_ID)) return false;
+        if (btn.closest('#' + SYNC_ENTRY_ID) || btn.closest('#' + LOG_ENTRY_ID)) return false;
         if (!isStaticFlowButton(btn)) return false;
         const txt = (btn.textContent || '').trim();
         return txt.length > 0 && !/^(保存|应用|Save|Apply|关闭|Close)$/i.test(txt);
@@ -176,7 +186,7 @@ function buildMountSettingsLogButtonScript(options) {
 
         const leaves = Array.from(dialog.querySelectorAll('*')).filter((node) => {
           if (node.children.length > 0) return false;
-          if (node.closest('#' + ENTRY_ID)) return false;
+          if (node.closest('#' + SYNC_ENTRY_ID) || node.closest('#' + LOG_ENTRY_ID)) return false;
           return CONFIG_TITLES.includes((node.textContent || '').trim());
         });
         for (const leaf of leaves) {
@@ -184,10 +194,10 @@ function buildMountSettingsLogButtonScript(options) {
           while (rowCandidate && rowCandidate !== dialog) {
             const parent = rowCandidate.parentElement;
             if (!parent || parent === dialog) break;
-            const siblings = Array.from(parent.children).filter((ch) => ch.id !== ENTRY_ID);
+            const siblings = Array.from(parent.children).filter((ch) => !isOursId(ch.id));
             const matchedRows = siblings.filter((ch) => hitsTitle(ch.textContent || '') === 1);
             if (matchedRows.length >= 2) {
-              const sampleRow = matchedRows[matchedRows.length - 1] || rowCandidate;
+              const sampleRow = matchedRows[0] || rowCandidate;
               return { dialog, rows: parent, sampleRow };
             }
             rowCandidate = parent;
@@ -197,53 +207,39 @@ function buildMountSettingsLogButtonScript(options) {
       return null;
     };
 
-    const syncSettings = () => {
-      const match = findSettingsRows();
-      if (!match) return;
-      const { dialog, rows, sampleRow } = match;
-      const existing = document.getElementById(ENTRY_ID);
-      if (existing && existing.parentElement === rows) return;
-      if (existing) existing.remove();
-
-      ensureStyle();
-
-      const btnSample = findDialogButtonSample(dialog);
+    const buildNativeRow = ({ id, title, desc, btnText, btnId, onClick, sampleRow, btnSample }) => {
       const createBtn = () => {
         const btn = btnSample ? btnSample.cloneNode(false) : document.createElement('button');
         if (!btnSample) {
-          btn.className = 'vn-log-settings-btn-fallback';
+          btn.className = 'webdav-sync-settings-btn-fallback';
         } else {
-          btn.removeAttribute('id');
           btn.style.position = 'static';
         }
+        btn.id = btnId;
         btn.type = 'button';
-        btn.textContent = '打开日志';
+        btn.textContent = btnText;
         btn.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          invokeOpen();
+          onClick(btn);
         });
         return btn;
       };
 
       if (sampleRow) {
         const bar = sampleRow.cloneNode(true);
-        bar.id = ENTRY_ID;
-
+        bar.id = id;
         const leaves = Array.from(bar.querySelectorAll('*')).filter((el) => el.children.length === 0);
         const titleNode = leaves.find((el) => CONFIG_TITLES.includes((el.textContent || '').trim()));
         if (titleNode) {
-          titleNode.textContent = '查看同步日志';
+          titleNode.textContent = title;
           if (titleNode.tagName === 'LABEL') titleNode.removeAttribute('for');
           const box = titleNode.parentElement;
           if (box) {
             const descNode = Array.from(box.children).find((ch) => ch !== titleNode && (ch.textContent || '').trim().length > 0);
-            if (descNode) {
-              descNode.textContent = '打开原生日志弹层（支持实时查看、按级别筛选、搜索、复制与定位 .log 文件）';
-            }
+            if (descNode) descNode.textContent = desc;
           }
         }
-
         const control = bar.querySelector('button, [role="switch"], input, select');
         const actionBtn = createBtn();
         if (control && control.parentElement) {
@@ -251,24 +247,78 @@ function buildMountSettingsLogButtonScript(options) {
         } else {
           bar.appendChild(actionBtn);
         }
-
-        rows.appendChild(bar);
-        return;
+        return bar;
       }
 
       const bar = document.createElement('div');
-      bar.id = ENTRY_ID;
-      bar.className = 'vn-log-settings-fallback';
+      bar.id = id;
+      bar.className = 'webdav-sync-settings-fallback';
       const left = document.createElement('div');
       const t = document.createElement('div');
-      t.textContent = '查看同步日志';
+      t.textContent = title;
       const d = document.createElement('div');
-      d.textContent = '打开原生日志弹层（支持实时查看、按级别筛选、搜索、复制与定位 .log 文件）';
+      d.textContent = desc;
       left.appendChild(t);
       left.appendChild(d);
       bar.appendChild(left);
       bar.appendChild(createBtn());
-      rows.appendChild(bar);
+      return bar;
+    };
+
+    const syncButtonState = (syncing) => {
+      window.__webdavSyncSettingsIsSyncing = Boolean(syncing);
+      const btn = document.getElementById('webdav-sync-settings-trigger-btn');
+      if (btn) {
+        btn.disabled = Boolean(syncing);
+        btn.textContent = syncing ? '同步中...' : '立即同步';
+      }
+    };
+
+    const syncSettings = () => {
+      const match = findSettingsRows();
+      if (!match) return;
+      const { dialog, rows, sampleRow } = match;
+      const existingSync = document.getElementById(SYNC_ENTRY_ID);
+      const existingLog = document.getElementById(LOG_ENTRY_ID);
+      if (existingSync && existingSync.parentElement === rows && existingLog && existingLog.parentElement === rows) {
+        syncButtonState(Boolean(window.__webdavSyncSettingsIsSyncing));
+        return;
+      }
+      if (existingSync) existingSync.remove();
+      if (existingLog) existingLog.remove();
+
+      ensureStyle();
+      const btnSample = findDialogButtonSample(dialog);
+
+      const syncRow = buildNativeRow({
+        id: SYNC_ENTRY_ID,
+        title: '立即手动同步',
+        desc: '点击立即执行一次 WebDAV 双向合并同步',
+        btnText: window.__webdavSyncSettingsIsSyncing ? '同步中...' : '立即同步',
+        btnId: 'webdav-sync-settings-trigger-btn',
+        sampleRow,
+        btnSample,
+        onClick: (btn) => {
+          if (btn.disabled) return;
+          syncButtonState(true);
+          invokeIpc(IPC_SYNC);
+        }
+      });
+
+      const logRow = buildNativeRow({
+        id: LOG_ENTRY_ID,
+        title: '查看同步日志',
+        desc: '打开原生日志弹层（实时查看、按级别筛选、搜索、复制与定位 .log 文件）',
+        btnText: '打开日志',
+        btnId: 'webdav-sync-settings-open-log-btn',
+        sampleRow,
+        btnSample,
+        onClick: () => invokeIpc(IPC_OPEN)
+      });
+
+      rows.appendChild(syncRow);
+      rows.appendChild(logRow);
+      syncButtonState(Boolean(window.__webdavSyncSettingsIsSyncing));
     };
 
     let scheduled = false;
@@ -284,7 +334,7 @@ function buildMountSettingsLogButtonScript(options) {
     const isOurs = (node) => {
       let cur = node;
       while (cur && cur !== document.body) {
-        if (cur.id === ENTRY_ID || cur.id === OVERLAY_ID) return true;
+        if (cur.id === SYNC_ENTRY_ID || cur.id === LOG_ENTRY_ID || cur.id === OVERLAY_ID) return true;
         cur = cur.parentNode;
       }
       return false;
@@ -305,15 +355,18 @@ function buildMountSettingsLogButtonScript(options) {
     const timer = window.setInterval(scheduleSync, 1500);
 
     window.__webdavSyncSettingsSync = syncSettings;
+    window.__webdavSyncSettingsSetSyncing = syncButtonState;
     window.__webdavSyncSettingsTeardown = () => {
       try { observer.disconnect(); } catch {}
       window.clearInterval(timer);
-      const e = document.getElementById(ENTRY_ID);
-      if (e) e.remove();
-      const s = document.getElementById(STYLE_ID);
-      if (s) s.remove();
+      for (const id of [SYNC_ENTRY_ID, LOG_ENTRY_ID, STYLE_ID]) {
+        const el = document.getElementById(id);
+        if (el) el.remove();
+      }
       delete window.__webdavSyncSettingsInstalled;
       delete window.__webdavSyncSettingsSync;
+      delete window.__webdavSyncSettingsSetSyncing;
+      delete window.__webdavSyncSettingsIsSyncing;
       delete window.__webdavSyncSettingsTeardown;
     };
 
@@ -328,7 +381,7 @@ function buildUnmountSettingsLogButtonScript() {
       window.__webdavSyncSettingsTeardown();
       return 'teardown';
     }
-    for (const id of [${JSON.stringify(SETTINGS_ENTRY_ID)}, ${JSON.stringify(SETTINGS_STYLE_ID)}]) {
+    for (const id of [${JSON.stringify(SETTINGS_SYNC_ENTRY_ID)}, ${JSON.stringify(SETTINGS_LOG_ENTRY_ID)}, ${JSON.stringify(SETTINGS_STYLE_ID)}]) {
       const el = document.getElementById(id);
       if (el) el.remove();
     }
@@ -357,13 +410,14 @@ function parseLogViewerTemplate(htmlPath) {
   css += `
     :host {
       all: initial;
-      position: fixed;
-      inset: 0;
-      z-index: 2147483000;
+      position: fixed !important;
+      inset: 0 !important;
+      z-index: 2147483000 !important;
+      pointer-events: auto !important;
       display: none;
     }
     :host([data-open="true"]) {
-      display: block;
+      display: block !important;
     }
     .vn-log-backdrop {
       position: fixed;
@@ -375,6 +429,7 @@ function parseLogViewerTemplate(htmlPath) {
       background: rgba(0, 0, 0, 0.48);
       backdrop-filter: blur(8px);
       -webkit-backdrop-filter: blur(8px);
+      pointer-events: auto;
       animation: vnLogFadeIn 150ms ease-out;
     }
     .vn-log-backdrop[data-mode="light"] {
@@ -391,6 +446,7 @@ function parseLogViewerTemplate(htmlPath) {
       border-radius: 16px;
       border: 1px solid var(--border);
       overflow: hidden;
+      pointer-events: auto;
       box-shadow: 0 24px 64px rgba(0, 0, 0, 0.46);
       animation: vnLogPopIn 180ms cubic-bezier(.16, .9, .3, 1);
     }
@@ -398,6 +454,10 @@ function parseLogViewerTemplate(htmlPath) {
       background: color-mix(in srgb, var(--bg) 88%, transparent);
       backdrop-filter: blur(22px) saturate(1.15);
       -webkit-backdrop-filter: blur(22px) saturate(1.15);
+    }
+    .vn-log-shell .log-viewport {
+      overscroll-behavior: contain;
+      outline: none;
     }
     @keyframes vnLogPopIn {
       from { opacity: 0; transform: translateY(8px) scale(0.985); }
@@ -445,6 +505,7 @@ function buildOpenLogOverlayScript(options) {
 
     const host = document.createElement('div');
     host.id = HOST_ID;
+    host.style.pointerEvents = 'auto';
     const shadow = host.attachShadow({ mode: 'open' });
 
     const styleEl = document.createElement('style');
@@ -460,7 +521,22 @@ function buildOpenLogOverlayScript(options) {
 
     backdrop.appendChild(shell);
     shadow.appendChild(backdrop);
-    (document.body || document.documentElement).appendChild(host);
+    // 挂在 documentElement 而非 body，避免被 Radix Dialog 给 body 加的 pointer-events:none 与滚动锁影响
+    (document.documentElement || document.body).appendChild(host);
+
+    // 关键：阻止 wheel / touchmove 冒泡到 Radix Dialog 的 react-remove-scroll，
+    // 让弹层打开瞬间即可直接滚轮上下滑动，无需先点击交互。
+    shell.addEventListener('wheel', (e) => {
+      e.stopPropagation();
+    }, { passive: true });
+    shell.addEventListener('touchmove', (e) => {
+      e.stopPropagation();
+    }, { passive: true });
+
+    const viewportEl = shadow.getElementById('viewport');
+    if (viewportEl) {
+      viewportEl.setAttribute('tabindex', '-1');
+    }
 
     let isOpen = false;
     const logListeners = new Set();
@@ -494,12 +570,21 @@ function buildOpenLogOverlayScript(options) {
     };
 
     const openOverlay = () => {
+      const mountParent = document.documentElement || document.body;
+      if (host.parentNode !== mountParent || mountParent.lastElementChild !== host) {
+        mountParent.appendChild(host);
+      }
       isOpen = true;
       host.setAttribute('data-open', 'true');
       applyHostTheme();
       for (const fn of reopenListeners) {
         try { fn(); } catch {}
       }
+      window.setTimeout(() => {
+        if (isOpen && viewportEl) {
+          try { viewportEl.focus({ preventScroll: true }); } catch {}
+        }
+      }, 20);
     };
 
     backdrop.addEventListener('mousedown', (e) => {
@@ -609,7 +694,8 @@ function buildPushLogScript(entry) {
 }
 
 function buildPushSyncStateScript(syncing) {
-  return `(() => { if (window.__webdavLogOverlay) window.__webdavLogOverlay.setSyncState(${JSON.stringify(Boolean(syncing))}); })();`
+  const s = JSON.stringify(Boolean(syncing))
+  return `(() => { if (window.__webdavLogOverlay) window.__webdavLogOverlay.setSyncState(${s}); if (window.__webdavSyncSettingsSetSyncing) window.__webdavSyncSettingsSetSyncing(${s}); })();`
 }
 
 function buildCloseLogOverlayScript() {
@@ -629,7 +715,8 @@ function buildUnmountLogOverlayScript() {
 }
 
 module.exports = {
-  SETTINGS_ENTRY_ID,
+  SETTINGS_SYNC_ENTRY_ID,
+  SETTINGS_LOG_ENTRY_ID,
   OVERLAY_HOST_ID,
   parseLogViewerTemplate,
   buildMountSettingsLogButtonScript,

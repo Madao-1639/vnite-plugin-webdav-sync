@@ -143,7 +143,10 @@ function attachSettingsEntry(win) {
   if (!win || win.isDestroyed()) return
   const wc = win.webContents
   if (!wc || wc.isDestroyed()) return
-  const mountScript = buildMountSettingsLogButtonScript({ ipcOpenChannel: IPC_OPEN_LOG_OVERLAY })
+  const mountScript = buildMountSettingsLogButtonScript({
+    ipcOpenChannel: IPC_OPEN_LOG_OVERLAY,
+    ipcTriggerSyncChannel: IPC_TRIGGER_SYNC
+  })
 
   if (!attachedWebContents.has(wc)) {
     const onDidFinishLoad = () => {
@@ -279,8 +282,7 @@ async function getConfig() {
     syncOnStartup: Boolean(await db.getValue('syncOnStartup', true)),
     syncOnGameStop: Boolean(await db.getValue('syncOnGameStop', true)),
     syncIntervalMinutes: Number(await db.getValue('syncIntervalMinutes', 15)) || 0,
-    keepSnapshots: Math.max(0, Number(await db.getValue('keepSnapshots', 5)) || 0),
-    syncNow: Boolean(await db.getValue('syncNow', false))
+    keepSnapshots: Math.max(0, Number(await db.getValue('keepSnapshots', 5)) || 0)
   }
 }
 
@@ -797,10 +799,6 @@ async function pollTriggers() {
     const cfg = await getConfig()
     if (cfg.syncIntervalMinutes !== lastIntervalMinutes) {
       resetIntervalTimer(cfg.syncIntervalMinutes)
-    }
-    if (cfg.syncNow) {
-      await pluginApi.PluginDB.setValue('syncNow', false)
-      await runSync('manual')
     }
   } catch {
     // Ignore transient read errors
