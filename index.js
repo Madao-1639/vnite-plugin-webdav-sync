@@ -14,6 +14,15 @@ const { WebDAVClient, normalizeStrongEtag } = requireFresh('./webdav')
 const { mergeStates, hashObj } = requireFresh('./merge')
 const { FileLogger } = requireFresh('./logger')
 const { encryptJson, decryptJson, mergePluginConfigs } = requireFresh('./crypto-box')
+const {
+  buildMountSettingsLogButtonScript,
+  buildUnmountSettingsLogButtonScript,
+  buildOpenLogOverlayScript,
+  buildPushLogScript,
+  buildPushSyncStateScript,
+  buildCloseLogOverlayScript,
+  buildUnmountLogOverlayScript
+} = requireFresh('./log-overlay')
 
 const STATE_KEY_BASE = 'state.baseState'
 const STATE_KEY_DEVICE_ID = 'state.deviceId'
@@ -25,14 +34,13 @@ const IPC_GET_LOGS = 'webdav-sync:get-logs'
 const IPC_TRIGGER_SYNC = 'webdav-sync:trigger-sync'
 const IPC_CLEAR_LOGS = 'webdav-sync:clear-logs'
 const IPC_REVEAL_LOG_FILE = 'webdav-sync:reveal-log-file'
+const IPC_OPEN_LOG_OVERLAY = 'webdav-sync:open-log-overlay'
 const IPC_CLOSE_LOG_WINDOW = 'webdav-sync:close-log-window'
-const IPC_EVENT_LOG_APPEND = 'webdav-sync:log-append'
-const IPC_EVENT_SYNC_STATE = 'webdav-sync:sync-state'
 
 let pluginApi = null
 let logger = null
-let logWin = null
-let logView = null
+let windowCreatedHandler = null
+const attachedWebContents = new Map()
 let unsubGameStopped = null
 let intervalTimer = null
 let triggerWatcher = null
@@ -64,174 +72,137 @@ function ensureLogger() {
   return logger
 }
 
-function getLogWebContents() {
-  if (!logWin || logWin.isDestroyed()) return null
-  if (logView) {
-    try {
-      return logView.webContents && !logView.webContents.isDestroyed() ? logView.webContents : null
-    } catch {
-      return null
-    }
-  }
+function getMainWindows() {
   try {
-    return logWin.webContents && !logWin.webContents.isDestroyed() ? logWin.webContents : null
+    const { BrowserWindow } = getElectron()
+    return BrowserWindow.getAllWindows().filter((win) => win && !win.isDestroyed())
   } catch {
-    return null
+    return []
+  }
+}
+
+function pickPrimaryWindow() {
+  const wins = getMainWindows()
+  if (!wins.length) return null
+  return wins.find((w) => w.isFocused && w.isFocused()) || wins[0]
+}
+
+function runOnMainWindows(script) {
+  for (const win of getMainWindows()) {
+    const wc = win.webContents
+    if (!wc || wc.isDestroyed() || wc.isLoading()) continue
+    wc.executeJavaScript(script, true).catch(() => {})
   }
 }
 
 function writeLog(level, message) {
   const entry = ensureLogger().append(level, message)
   console.log(`[WebDAV-Sync] ${entry.raw}`)
-  const wc = getLogWebContents()
-  if (wc) {
-    try {
-      wc.send(IPC_EVENT_LOG_APPEND, entry)
-    } catch {
-      // ignore closed webContents
-    }
-  }
+  runOnMainWindows(buildPushLogScript(entry))
   return entry
 }
 
 function broadcastSyncState(syncing) {
-  const wc = getLogWebContents()
-  if (wc) {
+  runOnMainWindows(buildPushSyncStateScript(Boolean(syncing)))
+}
+
+async function openLogOverlay() {
+  const win = pickPrimaryWindow()
+  if (!win) return false
+  const wc = win.webContents
+  if (!wc || wc.isDestroyed()) return false
+
+  if (win.isMinimized && win.isMinimized()) win.restore()
+  if (win.show) win.show()
+  if (win.focus) win.focus()
+
+  const script = buildOpenLogOverlayScript({
+    htmlPath: path.join(__dirname, 'log-viewer.html'),
+    ipcChannels: {
+      getLogs: IPC_GET_LOGS,
+      triggerSync: IPC_TRIGGER_SYNC,
+      clearLogs: IPC_CLEAR_LOGS,
+      revealLogFile: IPC_REVEAL_LOG_FILE
+    }
+  })
+
+  try {
+    await wc.executeJavaScript(script, true)
+    return true
+  } catch (err) {
+    console.error('[WebDAV-Sync] Failed to open log overlay:', err)
+    return false
+  }
+}
+
+function closeLogOverlay() {
+  runOnMainWindows(buildCloseLogOverlayScript())
+}
+
+function attachSettingsEntry(win) {
+  if (!win || win.isDestroyed()) return
+  const wc = win.webContents
+  if (!wc || wc.isDestroyed()) return
+  const mountScript = buildMountSettingsLogButtonScript({ ipcOpenChannel: IPC_OPEN_LOG_OVERLAY })
+
+  if (!attachedWebContents.has(wc)) {
+    const onDidFinishLoad = () => {
+      wc.executeJavaScript(mountScript, true).catch(() => {})
+    }
+    const onDestroyed = () => {
+      attachedWebContents.delete(wc)
+    }
+    wc.on('did-finish-load', onDidFinishLoad)
+    wc.once('destroyed', onDestroyed)
+    attachedWebContents.set(wc, { onDidFinishLoad, onDestroyed })
+  }
+
+  if (!wc.isLoading()) {
+    wc.executeJavaScript(mountScript, true).catch(() => {})
+  }
+}
+
+function setupSettingsEntryLifecycle() {
+  try {
+    const { app } = getElectron()
+    if (!windowCreatedHandler && app && typeof app.on === 'function') {
+      windowCreatedHandler = (_event, win) => attachSettingsEntry(win)
+      app.on('browser-window-created', windowCreatedHandler)
+    }
+    for (const win of getMainWindows()) {
+      attachSettingsEntry(win)
+    }
+  } catch {
+    // ignore in non-electron test env
+  }
+}
+
+function teardownSettingsEntryLifecycle() {
+  try {
+    const { app } = getElectron()
+    if (windowCreatedHandler && app && typeof app.off === 'function') {
+      app.off('browser-window-created', windowCreatedHandler)
+    }
+  } catch {
+    // ignore
+  }
+  windowCreatedHandler = null
+
+  const unmountBtn = buildUnmountSettingsLogButtonScript()
+  const unmountOverlay = buildUnmountLogOverlayScript()
+  for (const [wc, handlers] of attachedWebContents.entries()) {
     try {
-      wc.send(IPC_EVENT_SYNC_STATE, Boolean(syncing))
+      if (wc && !wc.isDestroyed()) {
+        wc.off('did-finish-load', handlers.onDidFinishLoad)
+        wc.off('destroyed', handlers.onDestroyed)
+        wc.executeJavaScript(unmountOverlay, true).catch(() => {})
+        wc.executeJavaScript(unmountBtn, true).catch(() => {})
+      }
     } catch {
       // ignore
     }
   }
-}
-
-const LOG_WIN_TITLE = 'WebDAV 同步日志查看器'
-const LOG_WIN_BOUNDS = { width: 1040, height: 680, minWidth: 720, minHeight: 460 }
-const LOG_WEB_PREFERENCES = {
-  preload: path.join(__dirname, 'preload.js'),
-  contextIsolation: true,
-  nodeIntegration: false,
-  sandbox: false
-}
-
-function openLogViewerWindow() {
-  const electron = getElectron()
-  const { BrowserWindow, BaseWindow, WebContentsView } = electron
-
-  if (logWin && !logWin.isDestroyed()) {
-    if (logWin.isMinimized()) logWin.restore()
-    logWin.show()
-    logWin.focus()
-    return
-  }
-
-  const htmlPath = path.join(__dirname, 'log-viewer.html')
-
-  // 用 BaseWindow + WebContentsView 而不是 BrowserWindow：
-  // Vnite 的 ipcManager.send 只发给 BrowserWindow.getAllWindows()[0]，新开的窗口排在索引 0，
-  // 会让主窗口收不到 db:doc-changed（配置开关不复原）。BaseWindow 不进 BrowserWindow 列表。
-  if (typeof BaseWindow === 'function' && typeof WebContentsView === 'function') {
-    const win = new BaseWindow({
-      ...LOG_WIN_BOUNDS,
-      show: false,
-      title: LOG_WIN_TITLE,
-      backgroundColor: '#14161f',
-      autoHideMenuBar: true
-    })
-    if (typeof win.setTitle === 'function') {
-      win.setTitle(LOG_WIN_TITLE)
-    }
-    if (typeof win.removeMenu === 'function') {
-      win.removeMenu()
-    }
-    const view = new WebContentsView({ webPreferences: LOG_WEB_PREFERENCES })
-    win.contentView.addChildView(view)
-    logWin = win
-    logView = view
-
-    let fitTimer = null
-    const fit = () => {
-      if (win.isDestroyed()) return
-      let width = LOG_WIN_BOUNDS.width
-      let height = LOG_WIN_BOUNDS.height
-      try {
-        const cb = typeof win.getContentBounds === 'function' ? win.getContentBounds() : null
-        if (cb && cb.width > 0 && cb.height > 0) {
-          width = cb.width
-          height = cb.height
-        } else {
-          const wb = win.getBounds()
-          if (wb && wb.width > 0 && wb.height > 0) {
-            width = wb.width
-            height = wb.height
-          }
-        }
-      } catch {
-        // keep default size
-      }
-      try {
-        view.setBounds({ x: 0, y: 0, width, height })
-      } catch {
-        // ignore resize during teardown
-      }
-    }
-    fit()
-    win.on('resize', fit)
-    win.on('show', fit)
-    win.on('maximize', fit)
-    win.on('unmaximize', fit)
-    view.webContents.once('did-finish-load', () => {
-      fit()
-      if (!win.isDestroyed()) win.show()
-      fitTimer = setTimeout(() => {
-        fitTimer = null
-        fit()
-      }, 300)
-    })
-    win.on('closed', () => {
-      if (fitTimer) {
-        clearTimeout(fitTimer)
-        fitTimer = null
-      }
-      try {
-        if (view.webContents && !view.webContents.isDestroyed()) view.webContents.destroy()
-      } catch {
-        // ignore
-      }
-      if (logView === view) logView = null
-      if (logWin === win) logWin = null
-    })
-    view.webContents.loadFile(htmlPath).catch((err) => {
-      console.error('[WebDAV-Sync] Failed to load log-viewer.html:', err)
-    })
-    return
-  }
-
-  // 回退：没有 BaseWindow/WebContentsView 的旧版 Electron
-  const win = new BrowserWindow({
-    ...LOG_WIN_BOUNDS,
-    show: false,
-    title: LOG_WIN_TITLE,
-    backgroundColor: '#14161f',
-    autoHideMenuBar: true,
-    webPreferences: LOG_WEB_PREFERENCES
-  })
-  logWin = win
-  logView = null
-
-  win.once('ready-to-show', () => {
-    if (!win.isDestroyed()) {
-      win.show()
-    }
-  })
-
-  win.on('closed', () => {
-    if (logWin === win) logWin = null
-  })
-
-  win.loadFile(htmlPath).catch((err) => {
-    console.error('[WebDAV-Sync] Failed to load log-viewer.html:', err)
-  })
+  attachedWebContents.clear()
 }
 
 function registerLogIpc() {
@@ -240,6 +211,7 @@ function registerLogIpc() {
   ipcMain.removeHandler(IPC_TRIGGER_SYNC)
   ipcMain.removeHandler(IPC_CLEAR_LOGS)
   ipcMain.removeHandler(IPC_REVEAL_LOG_FILE)
+  ipcMain.removeHandler(IPC_OPEN_LOG_OVERLAY)
   ipcMain.removeHandler(IPC_CLOSE_LOG_WINDOW)
 
   ipcMain.handle(IPC_GET_LOGS, () => {
@@ -270,10 +242,12 @@ function registerLogIpc() {
     return true
   })
 
+  ipcMain.handle(IPC_OPEN_LOG_OVERLAY, async () => {
+    return openLogOverlay()
+  })
+
   ipcMain.handle(IPC_CLOSE_LOG_WINDOW, () => {
-    if (logWin && !logWin.isDestroyed()) {
-      logWin.close()
-    }
+    closeLogOverlay()
   })
 }
 
@@ -284,6 +258,7 @@ function unregisterLogIpc() {
     ipcMain.removeHandler(IPC_TRIGGER_SYNC)
     ipcMain.removeHandler(IPC_CLEAR_LOGS)
     ipcMain.removeHandler(IPC_REVEAL_LOG_FILE)
+    ipcMain.removeHandler(IPC_OPEN_LOG_OVERLAY)
     ipcMain.removeHandler(IPC_CLOSE_LOG_WINDOW)
   } catch {
     // ignore
@@ -305,8 +280,7 @@ async function getConfig() {
     syncOnGameStop: Boolean(await db.getValue('syncOnGameStop', true)),
     syncIntervalMinutes: Number(await db.getValue('syncIntervalMinutes', 15)) || 0,
     keepSnapshots: Math.max(0, Number(await db.getValue('keepSnapshots', 5)) || 0),
-    syncNow: Boolean(await db.getValue('syncNow', false)),
-    openLogViewer: Boolean(await db.getValue('openLogViewer', false))
+    syncNow: Boolean(await db.getValue('syncNow', false))
   }
 }
 
@@ -824,12 +798,6 @@ async function pollTriggers() {
     if (cfg.syncIntervalMinutes !== lastIntervalMinutes) {
       resetIntervalTimer(cfg.syncIntervalMinutes)
     }
-    if (cfg.openLogViewer) {
-      await pluginApi.PluginDB.setValue('openLogViewer', false)
-      setTimeout(() => {
-        openLogViewerWindow()
-      }, 250)
-    }
     if (cfg.syncNow) {
       await pluginApi.PluginDB.setValue('syncNow', false)
       await runSync('manual')
@@ -845,6 +813,7 @@ module.exports = {
     console.log('[WebDAV-Sync] Activating plugin...')
     ensureLogger()
     registerLogIpc()
+    setupSettingsEntryLifecycle()
 
     const cfg = await getConfig()
     resetIntervalTimer(cfg.syncIntervalMinutes)
@@ -885,20 +854,7 @@ module.exports = {
       clearTimeout(startupTimer)
       startupTimer = null
     }
-    if (logView) {
-      try {
-        if (logView.webContents && !logView.webContents.isDestroyed()) {
-          logView.webContents.destroy()
-        }
-      } catch {
-        // ignore
-      }
-    }
-    if (logWin && !logWin.isDestroyed()) {
-      logWin.destroy()
-    }
-    logWin = null
-    logView = null
+    teardownSettingsEntryLifecycle()
     unregisterLogIpc()
     logger = null
     pluginApi = null

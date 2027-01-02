@@ -148,16 +148,6 @@
       "controlOptions": {
         "controlType": "switch"
       }
-    },
-    {
-      "id": "openLogViewer",
-      "title": "查看同步日志",
-      "description": "打开此开关将弹出独立日志查看器窗口（支持实时查看、按级别筛选、搜索、复制与定位 .log 文件），开关会自动复原。",
-      "type": "boolean",
-      "default": false,
-      "controlOptions": {
-        "controlType": "switch"
-      }
     }
   ]
 }
